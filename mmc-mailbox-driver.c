@@ -22,6 +22,7 @@
 #include <linux/regmap.h>
 #include <linux/slab.h>
 #include <linux/version.h>
+#include <linux/reboot.h>
 
 #include <linux/mod_devicetable.h>
 #include <linux/nvmem-provider.h>
@@ -324,25 +325,20 @@ static int at24_write(void* priv, unsigned int off, void* val, size_t count)
     return 0;
 }
 
-static struct at24_data* mmc_mb_pwroff_inst = NULL;
-
-static void mmc_mailbox_do_poweroff(void)
+static int mmc_mailbox_do_poweroff(struct sys_off_data *data)
 {
 #define MB_FPGA_STATUS_OFFS 2046
 #define MB_FPGA_STATUS_SHDN_FINISHED BIT(2)
 
     uint8_t stat = MB_FPGA_STATUS_SHDN_FINISHED;
+    struct at24_data* mmc_mailbox = (struct at24_data*)(data->cb_data);
 
-    if (!mmc_mb_pwroff_inst) {
-        dev_err(&mmc_mb_pwroff_inst->client->dev, "no mailbox instance available\n");
-        return;
+    dev_info(&mmc_mailbox->client->dev, "Sending SHDN_FINISHED to MMC\n");
+    while (1) {
+        regmap_bulk_write(mmc_mailbox->regmap, MB_FPGA_STATUS_OFFS, &stat, sizeof(stat));
+        mdelay(100);
     }
-
-    dev_info(&mmc_mb_pwroff_inst->client->dev, "Sending SHDN_FINISHED to MMC\n");
-    regmap_bulk_write(mmc_mb_pwroff_inst->regmap, MB_FPGA_STATUS_OFFS, &stat, sizeof(stat));
-    mdelay(1000);
-
-    WARN_ON(1);
+    return 0;
 }
 
 static const struct at24_chip_data* at24_get_chip_data(struct device* dev)
@@ -413,16 +409,12 @@ static int mmc_mailbox_probe(struct i2c_client* client)
     regmap_config.val_bits = 8;
     regmap_config.reg_bits = 16;
     regmap_config.disable_locking = true;
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 0, 0)
-    regmap_config.cache_type = REGCACHE_NONE;
-    regmap_config.max_register = byte_len - 1;
-#endif
 
     regmap = devm_regmap_init_i2c(client, &regmap_config);
     if (IS_ERR(regmap))
         return PTR_ERR(regmap);
 
-    mmc_mailbox = devm_kzalloc(dev, sizeof(*mmc_mailbox), GFP_KERNEL);
+    mmc_mailbox = devm_kzalloc(dev, sizeof(mmc_mailbox), GFP_KERNEL);
     if (!mmc_mailbox)
         return -ENOMEM;
 
@@ -436,10 +428,6 @@ static int mmc_mailbox_probe(struct i2c_client* client)
     if (!i2c_fn_i2c && mmc_mailbox->write_max > I2C_SMBUS_BLOCK_MAX)
         mmc_mailbox->write_max = I2C_SMBUS_BLOCK_MAX;
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
-    nvmem_config.type = NVMEM_TYPE_EEPROM;
-    nvmem_config.id = NVMEM_DEVID_AUTO;
-#endif
     nvmem_config.name = dev_name(dev);
     nvmem_config.dev = dev;
     nvmem_config.read_only = false;
@@ -454,38 +442,26 @@ static int mmc_mailbox_probe(struct i2c_client* client)
     nvmem_config.word_size = 1;
     nvmem_config.size = byte_len;
 
+    mmc_mailbox->nvmem = devm_nvmem_register(dev, &nvmem_config);
+    if (IS_ERR(mmc_mailbox->nvmem))
+        return PTR_ERR(mmc_mailbox->nvmem);
+
     i2c_set_clientdata(client, mmc_mailbox);
 
     /* enable runtime pm */
     pm_runtime_set_active(dev);
     pm_runtime_enable(dev);
 
-#if LINUX_VERSION_CODE >= KERNEL_VERSION(6, 6, 0)
-    /* Use newer error handling for v6.6+ */
-    mmc_mailbox->nvmem = devm_nvmem_register(dev, &nvmem_config);
-    if (IS_ERR(mmc_mailbox->nvmem)) {
-        err = PTR_ERR(mmc_mailbox->nvmem);
-        pm_runtime_disable(dev);
-        return dev_err_probe(dev, err, "failed to register nvmem\n");
-    }
-#else
-    /* Original nvmem registration for older kernels */
-    mmc_mailbox->nvmem = devm_nvmem_register(dev, &nvmem_config);
-    if (IS_ERR(mmc_mailbox->nvmem))
-        pm_runtime_disable(dev);
-        return PTR_ERR(mmc_mailbox->nvmem);
-#endif
-
     /*
    * Perform a one-byte test read to verify that the
    * chip is functional.
    */
     err = at24_read(mmc_mailbox, 0, &test_byte, 1);
+    pm_runtime_idle(dev);
     if (err) {
         pm_runtime_disable(dev);
         return -ENODEV;
     }
-    pm_runtime_idle(dev);
 
     dev_info(dev,
              "%u byte %s EEPROM, %u bytes/write\n",
@@ -493,13 +469,7 @@ static int mmc_mailbox_probe(struct i2c_client* client)
              client->name,
              mmc_mailbox->write_max);
 
-    /* If a pm_power_off function has already been added, leave it alone */
-    if (pm_power_off != NULL) {
-        dev_err(dev, "pm_power_off function already registered\n");
-        return 0;
-    }
-    mmc_mb_pwroff_inst = mmc_mailbox;
-    pm_power_off = &mmc_mailbox_do_poweroff;
+    devm_register_sys_off_handler(dev, SYS_OFF_MODE_POWER_OFF, SYS_OFF_PRIO_FIRMWARE+1, mmc_mailbox_do_poweroff, mmc_mailbox);
 
     return 0;
 }
@@ -514,10 +484,6 @@ mmc_mailbox_remove(struct i2c_client* client)
 {
     pm_runtime_disable(&client->dev);
     pm_runtime_set_suspended(&client->dev);
-
-    if (pm_power_off == &mmc_mailbox_do_poweroff) {
-        pm_power_off = NULL;
-    }
 
 #if LINUX_VERSION_CODE < KERNEL_VERSION(6, 1, 0)
     return 0;
